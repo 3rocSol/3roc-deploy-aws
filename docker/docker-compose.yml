@@ -1,0 +1,323 @@
+version: "3.9"
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 3ROC Desk — Docker Compose (Self-Hosted on AWS or bare metal)
+#
+# Usage:
+#   cp config/.env.template .env && nano .env   # fill in your values
+#   docker compose -f docker/docker-compose.yml up -d
+#
+# For production, layer the prod overrides:
+#   docker compose -f docker/docker-compose.yml -f docker/docker-compose.prod.yml up -d
+#
+# AWS managed services note:
+#   When deploying to ECS Fargate, the managed services (postgres, redis, minio)
+#   are replaced by RDS, ElastiCache, and S3 respectively. This compose file
+#   is for self-hosted / local use. Set DATABASE_URL, REDIS_URL, and
+#   AWS_S3_BUCKET in your .env to point to the managed services instead.
+# ══════════════════════════════════════════════════════════════════════════════
+
+x-service-defaults: &service-defaults
+  env_file: ../.env
+  restart: unless-stopped
+  networks:
+    - 3roc-internal
+  logging:
+    driver: "json-file"
+    options:
+      max-size: "50m"
+      max-file: "5"
+
+x-healthcheck-defaults: &healthcheck-defaults
+  interval: 30s
+  timeout:  10s
+  retries:  3
+  start_period: 45s
+
+services:
+
+  # ── Infrastructure (self-hosted mode only — replaced by AWS managed in ECS) ─
+
+  postgres:
+    <<: *service-defaults
+    image: pgvector/pgvector:pg16
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    environment:
+      POSTGRES_DB:       3roc_servicedesk
+      POSTGRES_USER:     postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD-SHELL", "pg_isready -U postgres -d 3roc_servicedesk"]
+
+  redis:
+    <<: *service-defaults
+    image: redis:7-alpine
+    command: >
+      redis-server
+      --appendonly yes
+      --maxmemory 256mb
+      --maxmemory-policy allkeys-lru
+    volumes:
+      - redis-data:/data
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD", "redis-cli", "ping"]
+
+  minio:
+    <<: *service-defaults
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    volumes:
+      - uploads:/data
+    environment:
+      MINIO_ROOT_USER:     ${AWS_ACCESS_KEY_ID:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${AWS_SECRET_ACCESS_KEY:-minioadmin}
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD", "mc", "ready", "local"]
+
+  clamav:
+    <<: *service-defaults
+    image: clamav/clamav:latest
+    ports:
+      - "127.0.0.1:3310:3310"
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD-SHELL", "clamdscan --version || exit 1"]
+      start_period: 120s
+
+  # ── Backend microservices ───────────────────────────────────────────────────
+
+  api-gateway:
+    <<: *service-defaults
+    image: ${ECR_BASE:-ghcr.io/3rocsol}/3roc-api-gateway:${VERSION:-latest}
+    ports:
+      - "3000:3000"
+    networks:
+      - 3roc-internal
+      - 3roc-external
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      PORT_API_GATEWAY: "3000"
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/health || exit 1"]
+
+  auth-service:
+    <<: *service-defaults
+    image: ${ECR_BASE:-ghcr.io/3rocsol}/3roc-auth-service:${VERSION:-latest}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      PORT_AUTH_SERVICE: "3001"
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3001/health || exit 1"]
+
+  ticket-service:
+    <<: *service-defaults
+    image: ${ECR_BASE:-ghcr.io/3rocsol}/3roc-ticket-service:${VERSION:-latest}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      PORT_TICKET_SERVICE: "3002"
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3002/health || exit 1"]
+
+  sla-service:
+    <<: *service-defaults
+    image: ${ECR_BASE:-ghcr.io/3rocsol}/3roc-sla-service:${VERSION:-latest}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      PORT_SLA_SERVICE: "3003"
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3003/health || exit 1"]
+
+  notification-service:
+    <<: *service-defaults
+    image: ${ECR_BASE:-ghcr.io/3rocsol}/3roc-notification-service:${VERSION:-latest}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      PORT_NOTIFICATION_SERVICE: "3004"
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3004/health || exit 1"]
+
+  ai-service:
+    <<: *service-defaults
+    image: ${ECR_BASE:-ghcr.io/3rocsol}/3roc-ai-service:${VERSION:-latest}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      PORT_AI_SERVICE: "3005"
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3005/health || exit 1"]
+
+  kb-service:
+    <<: *service-defaults
+    image: ${ECR_BASE:-ghcr.io/3rocsol}/3roc-kb-service:${VERSION:-latest}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PORT_KB_SERVICE: "3006"
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3006/health || exit 1"]
+
+  project-service:
+    <<: *service-defaults
+    image: ${ECR_BASE:-ghcr.io/3rocsol}/3roc-project-service:${VERSION:-latest}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PORT_PROJECT_SERVICE: "3007"
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3007/health || exit 1"]
+
+  billing-service:
+    <<: *service-defaults
+    image: ${ECR_BASE:-ghcr.io/3rocsol}/3roc-billing-service:${VERSION:-latest}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PORT_BILLING_SERVICE: "3008"
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3008/health || exit 1"]
+
+  report-service:
+    <<: *service-defaults
+    image: ${ECR_BASE:-ghcr.io/3rocsol}/3roc-report-service:${VERSION:-latest}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      PORT_REPORT_SERVICE: "3009"
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3009/health || exit 1"]
+
+  file-service:
+    <<: *service-defaults
+    image: ${ECR_BASE:-ghcr.io/3rocsol}/3roc-file-service:${VERSION:-latest}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    environment:
+      PORT_FILE_SERVICE: "3010"
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3010/health || exit 1"]
+
+  admin-service:
+    <<: *service-defaults
+    image: ${ECR_BASE:-ghcr.io/3rocsol}/3roc-admin-service:${VERSION:-latest}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      PORT_ADMIN_SERVICE: "3011"
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3011/health || exit 1"]
+
+  # ── Frontend ────────────────────────────────────────────────────────────────
+
+  web:
+    <<: *service-defaults
+    image: ${ECR_BASE:-ghcr.io/3rocsol}/3roc-web:${VERSION:-latest}
+    depends_on:
+      api-gateway:
+        condition: service_healthy
+    environment:
+      PORT: "3100"
+      NEXT_PUBLIC_API_URL: "${PLATFORM_URL:-http://localhost:3000}"
+    networks:
+      - 3roc-internal
+      - 3roc-external
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3100 || exit 1"]
+
+  # ── Reverse Proxy ───────────────────────────────────────────────────────────
+
+  nginx:
+    image: nginx:alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ../config/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./certs:/etc/nginx/certs:ro
+      - nginx-logs:/var/log/nginx
+    depends_on:
+      web:
+        condition: service_healthy
+      api-gateway:
+        condition: service_healthy
+    networks:
+      - 3roc-external
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD", "wget", "-qO-", "http://localhost/nginx-health"]
+
+networks:
+  3roc-internal:
+    driver: bridge
+    internal: true
+  3roc-external:
+    driver: bridge
+
+volumes:
+  postgres-data:
+    driver: local
+  redis-data:
+    driver: local
+  uploads:
+    driver: local
+  backups:
+    driver: local
+  nginx-logs:
+    driver: local

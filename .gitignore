@@ -1,0 +1,5 @@
+.env
+docker/certs/
+*.pem
+*.key
+*.p12
